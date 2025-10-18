@@ -1,0 +1,158 @@
+# signal_bot_coingecko.py
+# Dépendances : pandas, numpy, requests, PyGithub
+import os
+import json
+import math
+import requests
+import pandas as pd
+import numpy as np
+from datetime import datetime, timezone
+from github import Github
+
+# ========== CONFIG ==========
+SYMBOLS = os.getenv("SYMBOLS", "bitcoin,ethereum").split(",")  # CoinGecko IDs
+CURRENCY = os.getenv("CURRENCY", "usd")
+INTERVAL = os.getenv("INTERVAL", "1m")   # "1m" ou "5m"
+LIMIT = int(os.getenv("LIMIT", "200"))
+
+# Indicateurs
+MA_FAST = int(os.getenv("MA_FAST", "9"))
+MA_SLOW = int(os.getenv("MA_SLOW", "21"))
+TWAP_LEN = int(os.getenv("TWAP_LEN", "15"))
+RSI_LEN = int(os.getenv("RSI_LEN", "9"))
+RSI_BUY = int(os.getenv("RSI_BUY", "45"))
+RSI_SELL = int(os.getenv("RSI_SELL", "55"))
+MACD_FAST = int(os.getenv("MACD_FAST", "5"))
+MACD_SLOW = int(os.getenv("MACD_SLOW", "13"))
+MACD_SIG = int(os.getenv("MACD_SIG", "4"))
+VOL_LEN = int(os.getenv("VOL_LEN", "10"))
+VOL_MULT = float(os.getenv("VOL_MULT", "1.2"))
+OB_LOOKBACK = int(os.getenv("OB_LOOKBACK", "10"))
+OB_MULT = float(os.getenv("OB_MULT", "1.5"))
+
+# GitHub / Telegram config
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+
+SIGNALS_FILE = "signals.json"
+
+# ========== UTIL / FETCH ==========
+def fetch_klines_coingecko(symbol_id, vs_currency="usd", interval="1m", limit=200):
+    """Récupère les OHLC depuis CoinGecko"""
+    # CoinGecko OHLC days param: 1, 7, 14, 30, 90, 180, 365, max
+    # On récupère 1 jour par défaut et on filtre après
+    url = f"https://api.coingecko.com/api/v3/coins/{symbol_id}/ohlc?vs_currency={vs_currency}&days=1"
+    r = requests.get(url, timeout=10)
+    r.raise_for_status()
+    data = r.json()
+    # Chaque entrée = [timestamp(ms), open, high, low, close]
+    rows = []
+    for k in data[-limit:]:
+        ts = int(k[0]) // 1000
+        rows.append({
+            "datetime": datetime.fromtimestamp(ts, tz=timezone.utc),
+            "open": float(k[1]),
+            "high": float(k[2]),
+            "low": float(k[3]),
+            "close": float(k[4]),
+            "volume": np.nan  # CoinGecko OHLC ne retourne pas le volume
+        })
+    df = pd.DataFrame(rows)
+    return df
+
+# ========== INDICATORS ==========
+def ema(series, length):
+    return series.ewm(span=length, adjust=False).mean()
+
+def sma(series, length):
+    return series.rolling(length).mean()
+
+def compute_rsi(series, length):
+    delta = series.diff()
+    up = delta.clip(lower=0)
+    down = -delta.clip(upper=0)
+    ma_up = up.rolling(length).mean()
+    ma_down = down.rolling(length).mean()
+    rs = ma_up / ma_down
+    rsi = 100 - (100 / (1 + rs))
+    return rsi
+
+def compute_macd(series, fast, slow, signal):
+    exp1 = series.ewm(span=fast, adjust=False).mean()
+    exp2 = series.ewm(span=slow, adjust=False).mean()
+    macd_line = exp1 - exp2
+    macd_signal = macd_line.ewm(span=signal, adjust=False).mean()
+    macd_hist = macd_line - macd_signal
+    return macd_line, macd_signal, macd_hist
+
+def detect_order_blocks(df, lookback=10, ob_mult=1.5):
+    last_bull = np.nan
+    last_bear = np.nan
+    for i in range(1, lookback+1):
+        if i >= len(df): break
+        row = df.iloc[-1 - i]
+        oc_open = row["open"]; oc_close = row["close"]; oc_high = row["high"]; oc_low = row["low"]
+        vol_sma = df["volume"].rolling(VOL_LEN).mean().iloc[-1 - i] if "volume" in df else np.nan
+        lower_wick = min(oc_open, oc_close) - oc_low
+        upper_wick = oc_high - max(oc_open, oc_close)
+        body = abs(oc_close - oc_open)
+        wick_low_ratio = lower_wick / body if body != 0 else 9999
+        wick_high_ratio = upper_wick / body if body != 0 else 9999
+        if oc_close < oc_open and (not math.isnan(vol_sma)) and oc_vol > vol_sma * ob_mult if not math.isnan(vol_sma) else False and wick_low_ratio > 0.5:
+            last_bull = oc_low
+        if oc_close > oc_open and (not math.isnan(vol_sma)) and oc_vol > vol_sma * ob_mult if not math.isnan(vol_sma) else False and wick_high_ratio > 0.5:
+            last_bear = oc_high
+    return last_bull, last_bear
+
+# ========== SIGNAL DETECTION ==========
+def detect_signals_for_symbol(symbol_id):
+    df = fetch_klines_coingecko(symbol_id, CURRENCY, INTERVAL, LIMIT)
+    if df.empty or len(df) < max(MA_SLOW, TWAP_LEN, RSI_LEN, VOL_LEN) + 3:
+        print(f"[{symbol_id}] Pas assez de données")
+        return []
+
+    # Indicators
+    df["ma_fast"] = ema(df["close"], MA_FAST)
+    df["ma_slow"] = ema(df["close"], MA_SLOW)
+    df["typ"] = (df["high"] + df["low"] + df["close"]) / 3
+    df["twap"] = sma(df["typ"], TWAP_LEN)
+    df["rsi"] = compute_rsi(df["close"], RSI_LEN)
+    df["macd_line"], df["macd_signal"], df["macd_hist"] = compute_macd(df["close"], MACD_FAST, MACD_SLOW, MACD_SIG)
+
+    last_bull_ob, last_bear_ob = detect_order_blocks(df, OB_LOOKBACK, OB_MULT)
+    near_bull_ob = (not math.isnan(last_bull_ob)) and (df["close"].iloc[-1] <= last_bull_ob * 1.006 and df["close"].iloc[-1] >= last_bull_ob * 0.990)
+    near_bear_ob = (not math.isnan(last_bear_ob)) and (df["close"].iloc[-1] >= last_bear_ob * 0.994 and df["close"].iloc[-1] <= last_bear_ob * 1.010)
+
+    i = -1
+    is_bull_trend = df["ma_fast"].iloc[i] > df["ma_slow"].iloc[i]
+    is_bear_trend = df["ma_fast"].iloc[i] < df["ma_slow"].iloc[i]
+    conds_buy = [is_bull_trend, df["close"].iloc[i] > df["twap"].iloc[i], df["rsi"].iloc[i] <= RSI_BUY,
+                 df["macd_hist"].iloc[i] > 0, near_bull_ob]
+    conds_sell = [is_bear_trend, df["close"].iloc[i] < df["twap"].iloc[i], df["rsi"].iloc[i] >= RSI_SELL,
+                  df["macd_hist"].iloc[i] < 0, near_bear_ob]
+
+    # MA cross
+    prev_fast = df["ma_fast"].iloc[i-1]; prev_slow = df["ma_slow"].iloc[i-1]
+    ma_cross_buy = df["ma_fast"].iloc[i] > df["ma_slow"].iloc[i] and prev_fast <= prev_slow
+    ma_cross_sell = df["ma_fast"].iloc[i] < df["ma_slow"].iloc[i] and prev_fast >= prev_slow
+
+    signals = []
+    if all(conds_buy) and ma_cross_buy:
+        signals.append({"symbol": symbol_id, "signal": "BUY", "time": df["datetime"].iloc[i].isoformat()})
+    if all(conds_sell) and ma_cross_sell:
+        signals.append({"symbol": symbol_id, "signal": "SELL", "time": df["datetime"].iloc[i].isoformat()})
+
+    return signals
+
+# ========== GITHUB / TELEGRAM ==========
+def load_existing_signals():
+    try:
+        with open(SIGNALS_FILE, "r") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+def save_existing_signals(signals):
+    with open(SIGN
